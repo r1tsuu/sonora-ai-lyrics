@@ -31,14 +31,20 @@ mkdir -p ~/.cache/whisper-models && curl -L -o ~/.cache/whisper-models/ggml-larg
 
 ## Put it in the installed app
 
+macOS won't let a terminal write inside an app in `/Applications` (App Management), so build a
+patched copy next to it and swap the two. Quit Sonora first.
+
 ```sh
-ditto /Applications/Sonora.app ~/Applications/Sonora-original.app   # backup
-cp target/release/sonora /Applications/Sonora.app/Contents/MacOS/sonora
-codesign -d --entitlements :- ~/Applications/Sonora-original.app > /tmp/sonora.entitlements
-codesign --force --sign - --entitlements /tmp/sonora.entitlements /Applications/Sonora.app
+mkdir -p ~/Applications
+ditto /Applications/Sonora.app ~/Applications/Sonora-patched.app
+cp target/release/sonora ~/Applications/Sonora-patched.app/Contents/MacOS/sonora
+codesign -d --entitlements :- /Applications/Sonora.app > /tmp/sonora.entitlements
+codesign --force --sign - --entitlements /tmp/sonora.entitlements ~/Applications/Sonora-patched.app
+mv /Applications/Sonora.app ~/Applications/Sonora-stock.app        # backup
+mv ~/Applications/Sonora-patched.app /Applications/Sonora.app
 ```
 
-To undo, put the backup back.
+To undo, move `~/Applications/Sonora-stock.app` back to `/Applications/Sonora.app`.
 
 ## Knobs
 
