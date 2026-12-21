@@ -1,7 +1,7 @@
 From 31818d470fef49a2c598416604b1e84b4d2b6d7c Mon Sep 17 00:00:00 2001
 From: Sasha <sasha@ritsuko.dev>
 Date: Mon, 21 Dec 2026 11:32:53 +0000
-Subject: [PATCH 2/3] lyrics: let a source be a last resort
+Subject: [PATCH 2/4] lyrics: let a source be a last resort
 
 Adds LyricsProvider::fallback(). gather() asks fallback sources only once every
 other source has answered without usable lyrics, so a slow or costly source

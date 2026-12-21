@@ -1,8 +1,10 @@
 # sonora-ai-lyrics
 
 Patches for [Sonora](https://github.com/sonorahq/sonora) that fill in missing lyrics by
-transcribing the song with Whisper. They only kick in when every other lyrics source comes back
-empty. The result shows up as normal time-synced lyrics, credited to "Whisper AI".
+transcribing the song with Whisper, on demand. When no lyrics source has a song, the lyrics pane
+shows a **Transcribe with AI** button. Press it and a progress bar runs while the audio downloads
+and Whisper works, then the lyrics show up time-synced, credited to "Whisper AI". Next time the
+song plays they load straight from the cache.
 
 Built against Sonora **0.55.1** (`8bd8042`). macOS only for now.
 
@@ -11,6 +13,7 @@ Built against Sonora **0.55.1** (`8bd8042`). macOS only for now.
 | `0001` | Compiles Metal shaders at runtime. Only needed if you have no full Xcode. |
 | `0002` | Adds `LyricsProvider::fallback()`. Fallback sources run only when nothing else found lyrics. |
 | `0003` | The Whisper source. Gets audio from the local file, YouTube by video id, or a YouTube search, then runs `whisper-cli`. |
+| `0004` | Makes it on demand: the button and progress bar in the lyrics pane, plus `LyricsProvider::on_demand()` / `generate()`. |
 
 ## Apply
 
@@ -56,7 +59,7 @@ To undo, move `~/Applications/Sonora-stock.app` back to `/Applications/Sonora.ap
 
 ## Notes
 
-- A cold transcription takes about 15 to 25 s on an M3 Max. Sonora looks up lyrics for the next
-  track ahead of time, so in a queue the next song is usually ready.
+- A transcription takes about 15 to 25 s on an M3 Max. It keeps going if you skip the song, and
+  only one runs at a time.
 - Accuracy is what you'd expect from Whisper on music: close, not exact.
 - Sonora is GPL-3.0-or-later and so are these patches.

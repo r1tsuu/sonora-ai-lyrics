@@ -1,7 +1,7 @@
 From a99aa83539ce92430562b35c340f1991c1df277b Mon Sep 17 00:00:00 2001
 From: Sasha <sasha@ritsuko.dev>
 Date: Mon, 21 Dec 2026 11:32:53 +0000
-Subject: [PATCH 3/3] lyrics: transcribe missing lyrics from the audio with
+Subject: [PATCH 3/4] lyrics: transcribe missing lyrics from the audio with
  Whisper
 
 A fallback source that fetches the track's audio (the file itself, YouTube by

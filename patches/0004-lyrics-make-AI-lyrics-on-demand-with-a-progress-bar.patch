@@ -1,0 +1,702 @@
+From cd90d57dd1f30135af3f89daa82d732050194e89 Mon Sep 17 00:00:00 2001
+From: Sasha <sasha@ritsuko.dev>
+Date: Mon, 21 Dec 2026 11:49:08 +0000
+Subject: [PATCH 4/4] lyrics: make AI lyrics on demand, with a progress bar
+
+Whisper no longer transcribes on its own. Its search only reads transcripts
+made before, and the lyrics pane offers a "Transcribe with AI" button on a
+track with no lyrics. While it works the pane shows a progress bar fed by
+yt-dlp's download progress and whisper-cli's own, then looks the track up
+again so the new sheet shows. Adds LyricsProvider::on_demand() and generate().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ assets/i18n/en-US/player.ftl                  |   3 +
+ crates/lyric-sources/examples/whisper_once.rs |  10 +-
+ crates/lyric-sources/src/whisper/mod.rs       | 223 ++++++++++++------
+ crates/music/src/lib.rs                       |  15 ++
+ crates/state/src/lyrics.rs                    | 108 ++++++++-
+ crates/views/src/chrome/aside/sheet.rs        |  77 +++++-
+ 6 files changed, 359 insertions(+), 77 deletions(-)
+
+diff --git a/assets/i18n/en-US/player.ftl b/assets/i18n/en-US/player.ftl
+index 44bdbbd2..468c599c 100644
+--- a/assets/i18n/en-US/player.ftl
++++ b/assets/i18n/en-US/player.ftl
+@@ -171,6 +171,9 @@ lyrics-title = Lyrics
+ lyrics-idle = Play something to see its lyrics
+ lyrics-loading = Looking for lyrics…
+ lyrics-missing = No lyrics found, sorry!
++lyrics-generate = Transcribe with AI
++lyrics-generating-audio = Getting the audio…
++lyrics-generating = Transcribing… { $percent }%
+ lyrics-instrumental = This song is instrumental
+ lyrics-failed = Could not reach the lyrics service
+ lyrics-follow = Follow the song again
+diff --git a/crates/lyric-sources/examples/whisper_once.rs b/crates/lyric-sources/examples/whisper_once.rs
+index eec0bf8e..83ec21a1 100644
+--- a/crates/lyric-sources/examples/whisper_once.rs
++++ b/crates/lyric-sources/examples/whisper_once.rs
+@@ -1,4 +1,5 @@
+ //! cargo run -p lyric-sources --example whisper_once -- <youtube id> <title> <artist> <seconds>
++use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use lyric_sources::whisper::Whisper;
+@@ -18,8 +19,15 @@ async fn main() -> anyhow::Result<()> {
+             id: args[0].clone(),
+         }),
+     };
++    let whisper = Whisper::new();
+     let started = std::time::Instant::now();
+-    let hits = Whisper::new().search(&query).await?;
++    whisper
++        .generate(
++            &query,
++            Arc::new(|done| eprintln!("progress {:.0}%", done * 100.)),
++        )
++        .await?;
++    let hits = whisper.search(&query).await?;
+     println!(
+         "{} hit(s) in {:.1}s",
+         hits.len(),
+diff --git a/crates/lyric-sources/src/whisper/mod.rs b/crates/lyric-sources/src/whisper/mod.rs
+index 30f573eb..f1e1c114 100644
+--- a/crates/lyric-sources/src/whisper/mod.rs
++++ b/crates/lyric-sources/src/whisper/mod.rs
+@@ -1,6 +1,7 @@
+-//! PoC: lyrics transcribed from the track's own audio by Whisper, for when no other source has
+-//! any. The lookup asks this source only after every other one came back empty (see
+-//! `LyricsProvider::fallback`), so it never costs anything on a track that already has lyrics.
++//! PoC: lyrics transcribed from the track's own audio by Whisper, made when the listener asks
++//! for them on a track no other source has lyrics for (`LyricsProvider::generate`). The
++//! automatic lookup only reads transcripts made earlier, and only once every other source came
++//! back empty (`LyricsProvider::fallback`).
+ //!
+ //! The audio comes from the file itself for a local track, from YouTube by video id for a
+ //! YouTube Music track, and from a YouTube search on title, artist and length for anything else.
+@@ -18,7 +19,8 @@ use std::time::{Duration, Instant};
+ use anyhow::{Context as _, Result, bail};
+ use async_trait::async_trait;
+ use lyrics::lrc;
+-use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery};
++use music::{Lyrics, LyricsHit, LyricsProgress, LyricsProvider, LyricsQuery};
++use tokio::io::{AsyncBufReadExt as _, BufReader};
+ use tokio::process::Command;
+ use tokio::sync::Mutex;
+ 
+@@ -37,6 +39,11 @@ const MIN_WORDS: usize = 20;
+ const INTRO: Duration = Duration::from_secs(6);
+ /// How long a first line pulled out of an intro is shown before the second.
+ const FIRST_LINE: Duration = Duration::from_millis(2500);
++/// The share of the progress bar getting the audio takes; transcribing fills the rest.
++const AUDIO_SHARE: f32 = 0.3;
++/// What yt-dlp prints for download progress, and what whisper-cli prints for its own.
++const DOWNLOAD_MARK: &str = "PROG ";
++const WHISPER_MARK: &str = "progress =";
+ /// Lines Whisper is known to invent over music or silence, compared lowercased.
+ const HALLUCINATIONS: [&str; 12] = [
+     "thank you for watching",
+@@ -54,8 +61,7 @@ const HALLUCINATIONS: [&str; 12] = [
+ ];
+ 
+ pub struct Whisper {
+-    /// One transcription at a time: Whisper already uses the whole GPU, and a lookup asked twice
+-    /// for one track finds the first one's file once it gets the lock.
++    /// One transcription at a time: Whisper already uses the whole GPU.
+     busy: Mutex<()>,
+ }
+ 
+@@ -73,6 +79,10 @@ impl Default for Whisper {
+     }
+ }
+ 
++fn switched_off() -> bool {
++    std::env::var("SONORA_AI_LYRICS").is_ok_and(|value| value == "0")
++}
++
+ #[async_trait]
+ impl LyricsProvider for Whisper {
+     fn name(&self) -> &'static str {
+@@ -83,68 +93,89 @@ impl LyricsProvider for Whisper {
+         true
+     }
+ 
++    fn on_demand(&self) -> bool {
++        !switched_off()
++    }
++
++    /// Only what was transcribed before: transcribing waits for the listener to ask.
+     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
+-        if std::env::var("SONORA_AI_LYRICS").is_ok_and(|value| value == "0") {
++        if switched_off() {
+             return Ok(Vec::new());
+         }
+-        let cached = cache_path(query)?;
+-        if cached.exists() {
+-            return Ok(read_cached(&cached, query).into_iter().collect());
++        Ok(read_cached(&cache_path(query), query).into_iter().collect())
++    }
++
++    async fn generate(&self, query: &LyricsQuery, progress: LyricsProgress) -> Result<()> {
++        if switched_off() {
++            bail!("AI lyrics are switched off");
+         }
++        let cached = cache_path(query);
+         let _busy = self.busy.lock().await;
+-        if cached.exists() {
+-            return Ok(read_cached(&cached, query).into_iter().collect());
+-        }
+-        let started = Instant::now();
+-        log::info!(
+-            "lyrics: {SOURCE} transcribing {} by {}",
+-            query.title,
+-            query.artist
+-        );
+-        let work = tempdir()?;
+-        let result = transcribe(query, &work).await;
+-        std::fs::remove_dir_all(&work).ok();
+-        let mut lrc = result?;
+-        // Whisper mumbles a few words over an instrumental. Too few means no lyrics, and the
+-        // empty file keeps the track from being transcribed again.
+-        if words(&lrc) < MIN_WORDS {
+-            log::info!("lyrics: {SOURCE} heard no lyrics in {}", query.title);
+-            lrc.clear();
++        if !cached.exists() {
++            let started = Instant::now();
++            log::info!(
++                "lyrics: {SOURCE} transcribing {} by {}",
++                query.title,
++                query.artist
++            );
++            progress(0.);
++            let work = tempdir()?;
++            let result = transcribe(query, &work, &progress).await;
++            std::fs::remove_dir_all(&work).ok();
++            let mut lrc = result?;
++            // Whisper mumbles a few words over an instrumental. Too few means no lyrics, and the
++            // empty file keeps the track from being transcribed again.
++            if words(&lrc) < MIN_WORDS {
++                log::info!("lyrics: {SOURCE} heard no lyrics in {}", query.title);
++                lrc.clear();
++            }
++            if let Some(parent) = cached.parent() {
++                std::fs::create_dir_all(parent).ok();
++            }
++            std::fs::write(&cached, &lrc).context("writing the transcript")?;
++            log::info!(
++                "lyrics: {SOURCE} transcribed {} in {:.1}s",
++                query.title,
++                started.elapsed().as_secs_f32()
++            );
++            progress(1.);
+         }
+-        if let Some(parent) = cached.parent() {
+-            std::fs::create_dir_all(parent).ok();
++        if read_cached(&cached, query).is_none() {
++            bail!("No singing heard, it may be an instrumental");
+         }
+-        std::fs::write(&cached, &lrc).context("writing the transcript")?;
+-        log::info!(
+-            "lyrics: {SOURCE} transcribed {} in {:.1}s",
+-            query.title,
+-            started.elapsed().as_secs_f32()
+-        );
+-        Ok(read_cached(&cached, query).into_iter().collect())
++        Ok(())
+     }
+ }
+ 
+-async fn transcribe(query: &LyricsQuery, work: &Path) -> Result<String> {
++async fn transcribe(query: &LyricsQuery, work: &Path, progress: &LyricsProgress) -> Result<String> {
+     let wav = work.join("audio.wav");
+     match local_path(query) {
+         Some(path) => to_wav(&path, &wav).await?,
+-        None => download(query, work).await?,
++        None => download(query, work, progress).await?,
+     }
+     if !wav.exists() {
+-        bail!("no audio found to transcribe");
++        bail!("No audio found to transcribe");
+     }
++    progress(AUDIO_SHARE);
+     let model = std::env::var("SONORA_WHISPER_MODEL")
+         .map(PathBuf::from)
+         .unwrap_or_else(|_| home().join(MODEL));
+     let language = std::env::var("SONORA_WHISPER_LANGUAGE").unwrap_or_else(|_| "auto".into());
+     let out = work.join("out");
+-    run(Command::new(tool("whisper-cli")?)
+-        .arg("-m")
+-        .arg(&model)
+-        .arg("-f")
+-        .arg(&wav)
+-        .args(["-l", &language, "-olrc", "-np", "-of"])
+-        .arg(&out))
++    run(
++        Command::new(tool("whisper-cli")?)
++            .arg("-m")
++            .arg(&model)
++            .arg("-f")
++            .arg(&wav)
++            .args(["-l", &language, "-olrc", "-np", "-pp", "-of"])
++            .arg(&out),
++        |line| {
++            if let Some(done) = percent_after(line, WHISPER_MARK) {
++                progress(AUDIO_SHARE + (1. - AUDIO_SHARE) * done);
++            }
++        },
++    )
+     .await
+     .context("whisper-cli")?;
+     let lrc =
+@@ -153,7 +184,7 @@ async fn transcribe(query: &LyricsQuery, work: &Path) -> Result<String> {
+ }
+ 
+ /// Fetches the audio as 16 kHz mono WAV, what Whisper reads, into `work/audio.wav`.
+-async fn download(query: &LyricsQuery, work: &Path) -> Result<()> {
++async fn download(query: &LyricsQuery, work: &Path, progress: &LyricsProgress) -> Result<()> {
+     let secs = query.duration.as_secs();
+     let target = match query.id_for("youtube") {
+         Some(id) => format!("https://music.youtube.com/watch?v={id}"),
+@@ -162,8 +193,12 @@ async fn download(query: &LyricsQuery, work: &Path) -> Result<()> {
+     let mut command = Command::new(tool("yt-dlp")?);
+     command
+         .args([
+-            "-q",
++            "--quiet",
+             "--no-warnings",
++            "--progress",
++            "--newline",
++            "--progress-template",
++            "download:PROG %(progress._percent_str)s",
+             "--no-playlist",
+             "-f",
+             "bestaudio/best",
+@@ -193,8 +228,14 @@ async fn download(query: &LyricsQuery, work: &Path) -> Result<()> {
+         }
+     }
+     command.arg(target);
++    let report = |line: &str| {
++        if let Some(done) = percent_after(line, DOWNLOAD_MARK) {
++            // the last stretch is converting to WAV, which reports nothing
++            progress(AUDIO_SHARE * 0.9 * done);
++        }
++    };
+     // yt-dlp exits 101 once --max-downloads is reached, which is what we asked for.
+-    match run(&mut command).await {
++    match run(&mut command, report).await {
+         Ok(()) => Ok(()),
+         Err(_) if work.join("audio.wav").exists() => Ok(()),
+         Err(error) => Err(error.context("yt-dlp")),
+@@ -202,33 +243,66 @@ async fn download(query: &LyricsQuery, work: &Path) -> Result<()> {
+ }
+ 
+ async fn to_wav(from: &Path, to: &Path) -> Result<()> {
+-    run(Command::new(tool("ffmpeg")?)
+-        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+-        .arg(from)
+-        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+-        .arg(to))
++    run(
++        Command::new(tool("ffmpeg")?)
++            .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
++            .arg(from)
++            .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
++            .arg(to),
++        |_| {},
++    )
+     .await
+     .context("ffmpeg")
+ }
+ 
+-async fn run(command: &mut Command) -> Result<()> {
+-    let output = command
++/// Runs `command`, handing every line it prints on either stream to `on_line` as it comes.
++async fn run(command: &mut Command, mut on_line: impl FnMut(&str)) -> Result<()> {
++    let mut child = command
+         .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
+         .kill_on_drop(true)
+-        .output()
+-        .await
++        .spawn()
+         .context("starting the tool")?;
+-    if !output.status.success() {
+-        let stderr = String::from_utf8_lossy(&output.stderr);
+-        bail!(
+-            "{}: {}",
+-            output.status,
+-            stderr.trim().lines().last().unwrap_or_default()
+-        );
++    let mut out = BufReader::new(child.stdout.take().context("no stdout")?).split(b'\n');
++    let mut err = BufReader::new(child.stderr.take().context("no stderr")?).split(b'\n');
++    let (mut out_open, mut err_open) = (true, true);
++    let mut last_error = String::new();
++    while out_open || err_open {
++        tokio::select! {
++            line = out.next_segment(), if out_open => match line? {
++                Some(line) => on_line(&String::from_utf8_lossy(&line)),
++                None => out_open = false,
++            },
++            line = err.next_segment(), if err_open => match line? {
++                Some(line) => {
++                    let line = String::from_utf8_lossy(&line);
++                    on_line(&line);
++                    if !line.trim().is_empty() && !line.contains(WHISPER_MARK) {
++                        last_error = line.trim().to_owned();
++                    }
++                }
++                None => err_open = false,
++            },
++        }
++    }
++    let status = child.wait().await.context("waiting for the tool")?;
++    if !status.success() {
++        bail!("{status}: {last_error}");
+     }
+     Ok(())
+ }
+ 
++/// The percentage printed after `mark` in `line`, from 0 to 1.
++fn percent_after(line: &str, mark: &str) -> Option<f32> {
++    let rest = line.split_once(mark)?.1.trim();
++    let number = rest.trim_end_matches('%').trim();
++    number
++        .parse::<f32>()
++        .ok()
++        .map(|percent| (percent / 100.).clamp(0., 1.))
++}
++
+ fn words(lrc: &str) -> usize {
+     lrc.lines()
+         .map(|line| {
+@@ -297,13 +371,13 @@ fn local_path(query: &LyricsQuery) -> Option<PathBuf> {
+         .map(PathBuf::from)
+ }
+ 
+-fn cache_path(query: &LyricsQuery) -> Result<PathBuf> {
++fn cache_path(query: &LyricsQuery) -> PathBuf {
+     let mut hash = std::collections::hash_map::DefaultHasher::new();
+     match &query.track {
+         Some(track) => (track.kind, &track.id).hash(&mut hash),
+         None => (&query.title, &query.artist, query.duration.as_secs()).hash(&mut hash),
+     }
+-    Ok(cache_dir().join(format!("{:016x}.lrc", hash.finish())))
++    cache_dir().join(format!("{:016x}.lrc", hash.finish()))
+ }
+ 
+ fn cache_dir() -> PathBuf {
+@@ -348,6 +422,19 @@ mod tests {
+         assert_eq!(clean(lrc), "[00:01.00] real line");
+     }
+ 
++    #[test]
++    fn percent_reads_both_tools() {
++        assert_eq!(percent_after("PROG  45.0%", DOWNLOAD_MARK), Some(0.45));
++        assert_eq!(
++            percent_after(
++                "whisper_print_progress_callback: progress =  15%",
++                WHISPER_MARK
++            ),
++            Some(0.15)
++        );
++        assert_eq!(percent_after("PROG    N/A", DOWNLOAD_MARK), None);
++    }
++
+     #[test]
+     fn words_skip_timestamps() {
+         assert_eq!(words("[00:01.00] one two\n[00:02.50] three"), 3);
+diff --git a/crates/music/src/lib.rs b/crates/music/src/lib.rs
+index d4cbd8cc..d56027f1 100644
+--- a/crates/music/src/lib.rs
++++ b/crates/music/src/lib.rs
+@@ -648,8 +648,23 @@ pub trait LyricsProvider: Send + Sync {
+     fn fallback(&self) -> bool {
+         false
+     }
++
++    /// Whether the listener can ask this source to make lyrics that no source has, with
++    /// [`LyricsProvider::generate`]. Its `search` then answers only from what it made before.
++    fn on_demand(&self) -> bool {
++        false
++    }
++
++    /// Makes lyrics for `query`, so the next `search` finds them, telling `progress` how far
++    /// along it is from 0 to 1.
++    async fn generate(&self, _query: &LyricsQuery, _progress: LyricsProgress) -> Result<()> {
++        anyhow::bail!("{} makes no lyrics on demand", self.name())
++    }
+ }
+ 
++/// Where an on-demand lyrics source reports how far along it is, from 0 to 1.
++pub type LyricsProgress = Arc<dyn Fn(f32) + Send + Sync>;
++
+ /// What an engine is started with. `equalizer` is shared rather than copied: the engine keeps
+ /// reading it, so a change reaches the output without a restart.
+ #[derive(Clone, Debug)]
+diff --git a/crates/state/src/lyrics.rs b/crates/state/src/lyrics.rs
+index a777f3a3..a13409bc 100644
+--- a/crates/state/src/lyrics.rs
++++ b/crates/state/src/lyrics.rs
+@@ -7,7 +7,9 @@ use gpui::{App, Context, Entity, Task};
+ use logic::lyrics::{awaits_better, gather, ordered_with_romanizer};
+ use lyrics::LOCAL;
+ use lyrics::romanize::{Romanizer, Scripts};
+-use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey, WritingSystem};
++use music::{
++    LyricsHit, LyricsProgress, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey, WritingSystem,
++};
+ 
+ use crate::sheets::{Sheets, Unsaved};
+ use crate::{AppSettings, Io, Playback, Queue, QueuePosition, Session, SessionEvent, join};
+@@ -72,10 +74,21 @@ pub struct Lyrics {
+     /// apart from one of an answer it replaced.
+     stamp: u64,
+     save: Option<Task<()>>,
++    /// Lyrics the listener asked an on-demand source to make, while it works.
++    generating: Option<Generating>,
++    /// Why the last lyrics asked for could not be made, and for which track.
++    generate_failed: Option<(TrackId, String)>,
+     /// Moves the old lyrics.json into the cache database, once.
+     _migration: Task<()>,
+ }
+ 
++struct Generating {
++    id: TrackId,
++    /// How far along it is, from 0 to 1.
++    progress: f32,
++    _task: Task<()>,
++}
++
+ impl Lyrics {
+     pub fn new(
+         playback: Entity<Playback>,
+@@ -191,6 +204,8 @@ impl Lyrics {
+             romanizing: None,
+             stamp: 0,
+             save: None,
++            generating: None,
++            generate_failed: None,
+             _migration: migration,
+         }
+     }
+@@ -199,6 +214,97 @@ impl Lyrics {
+         &self.state
+     }
+ 
++    /// Whether a source can make lyrics for the track on show when the listener asks.
++    pub fn can_generate(&self) -> bool {
++        self.following_query.is_some() && self.providers.iter().any(|p| p.on_demand())
++    }
++
++    /// How far along, from 0 to 1, the lyrics being made for the track on show are.
++    pub fn generating(&self) -> Option<f32> {
++        self.generating
++            .as_ref()
++            .filter(|job| self.following.as_ref() == Some(&job.id))
++            .map(|job| job.progress)
++    }
++
++    /// Whether lyrics are being made for some track, which holds back another request.
++    pub fn generating_any(&self) -> bool {
++        self.generating.is_some()
++    }
++
++    /// Why making lyrics for the track on show failed, if it did.
++    pub fn generate_failed(&self) -> Option<&str> {
++        self.generate_failed
++            .as_ref()
++            .filter(|(id, _)| self.following.as_ref() == Some(id))
++            .map(|(_, reason)| reason.as_str())
++    }
++
++    /// Asks the on-demand source to make lyrics for the track on show, then looks the track up
++    /// again so they show. Only one runs at a time; it carries on if the track changes.
++    pub fn generate(&mut self, cx: &mut Context<Self>) {
++        if self.generating.is_some() {
++            return;
++        }
++        let (Some(id), Some(query)) = (self.following.clone(), self.following_query.clone()) else {
++            return;
++        };
++        let Some(provider) = self.providers.iter().find(|p| p.on_demand()).cloned() else {
++            return;
++        };
++        self.generate_failed = None;
++        let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel::<f32>();
++        let progress: LyricsProgress = Arc::new(move |done| {
++            sender.send(done).ok();
++        });
++        // The source drops `progress` when it is done, which ends the loop below.
++        let worker = self
++            .io
++            .spawn(async move { provider.generate(&query, progress).await });
++        let task = cx.spawn(async move |this, cx| {
++            while let Some(done) = incoming.recv().await {
++                let moved = this.update(cx, |this, cx| {
++                    if let Some(job) = this.generating.as_mut() {
++                        job.progress = done;
++                        cx.notify();
++                    }
++                });
++                if moved.is_err() {
++                    return;
++                }
++            }
++            let result = join(worker).await;
++            this.update(cx, |this, cx| {
++                let Some(job) = this.generating.take() else {
++                    return;
++                };
++                match result {
++                    Ok(()) => {
++                        log::info!("lyrics: made on demand for {}", job.id);
++                        this.recent.retain(|(id, _)| id != &job.id);
++                        if this.following.as_ref() == Some(&job.id) {
++                            this.forget(cx);
++                            this.follow(cx);
++                        }
++                    }
++                    Err(error) => {
++                        log::warn!("lyrics: could not make lyrics on demand: {error:#}");
++                        let reason = format!("{error:#}");
++                        this.generate_failed = Some((job.id, reason));
++                    }
++                }
++                cx.notify();
++            })
++            .ok();
++        });
++        self.generating = Some(Generating {
++            id,
++            progress: 0.,
++            _task: task,
++        });
++        cx.notify();
++    }
++
+     pub fn following(&self) -> Option<&TrackId> {
+         self.following.as_ref()
+     }
+diff --git a/crates/views/src/chrome/aside/sheet.rs b/crates/views/src/chrome/aside/sheet.rs
+index e3323a20..135dd006 100644
+--- a/crates/views/src/chrome/aside/sheet.rs
++++ b/crates/views/src/chrome/aside/sheet.rs
+@@ -12,7 +12,7 @@ use gpui::accesskit::Role;
+ use gpui::{
+     Animation, AnimationExt as _, AnyElement, App, Bounds, Context, Div, Entity, Font, FontWeight,
+     MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Size, SpringState, Stateful,
+-    StyleRefinement, Task, Window, canvas, div, ease_in_out, px,
++    StyleRefinement, Task, Window, canvas, div, ease_in_out, px, relative,
+ };
+ use i18n::t;
+ use music::{LyricsAttribution, LyricsHit, LyricsLine, TrackId};
+@@ -21,10 +21,15 @@ use state::{
+     Sonora,
+ };
+ use ui::{
+-    ActiveTheme as _, Button, Label, Motion, Scrollbar, Scroller, Springs, Text, ease_out_cubic,
+-    mix, snapped,
++    ActiveTheme as _, Button, Label, Motion, Scrollbar, Scroller, Springs, Text, Vacancy,
++    ease_out_cubic, mix, snapped,
+ };
+ 
++/// Below this share of the work, lyrics on demand are still waiting on the audio.
++const GENERATING_AUDIO: f32 = 0.3;
++/// How wide the bar showing lyrics being made is.
++const GENERATING_BAR: f32 = 180.;
++
+ use crate::chrome::{Chrome, PlayerBar};
+ use crate::shared::{effects, quiet};
+ 
+@@ -496,6 +501,66 @@ impl LyricsSheet {
+         view
+     }
+ 
++    /// The sheet of a track no source has lyrics for. When a source can make them, it offers
++    /// to, and shows how far along they are while it works.
++    fn missing(&self, cx: &mut Context<Self>) -> AnyElement {
++        let lyrics = self.lyrics.read(cx);
++        if !lyrics.can_generate() {
++            return wordless("lyrics-missing", "icons/mic-off.svg");
++        }
++        let progress = lyrics.generating();
++        let failed = lyrics.generate_failed().map(str::to_owned);
++        let busy = lyrics.generating_any();
++        let theme = *cx.theme();
++        let vacancy = Vacancy::new(t!("lyrics-missing"))
++            .spoken("lyrics-missing")
++            .icon("icons/mic-off.svg")
++            .flex_1();
++        match progress {
++            Some(done) => {
++                let detail = match done < GENERATING_AUDIO {
++                    true => t!("lyrics-generating-audio"),
++                    false => {
++                        let percent = format!("{}", (done * 100.).round() as u32);
++                        t!("lyrics-generating", percent = percent.as_str())
++                    }
++                };
++                let bar = div()
++                    .id("lyrics-generating")
++                    .role(Role::ProgressIndicator)
++                    .aria_numeric_value(f64::from(done))
++                    .mt(theme.metrics.pad)
++                    .w(px(GENERATING_BAR))
++                    .h(px(4.))
++                    .rounded_full()
++                    .bg(theme.muted_foreground.opacity(0.2))
++                    .child(
++                        div()
++                            .h_full()
++                            .w(relative(done.clamp(0.02, 1.)))
++                            .rounded_full()
++                            .bg(theme.primary),
++                    );
++                vacancy.detail(detail).action(bar).into_any_element()
++            }
++            None => {
++                let button = Button::new("lyrics-generate")
++                    .secondary()
++                    .small()
++                    .icon("icons/sparkles.svg")
++                    .label(t!("lyrics-generate"))
++                    .disabled(busy)
++                    .on_click(cx.listener(|this, _, _, cx| {
++                        this.lyrics.update(cx, |lyrics, cx| lyrics.generate(cx));
++                    }));
++                vacancy
++                    .when_some(failed, |vacancy, reason| vacancy.detail(reason))
++                    .action(div().mt(theme.metrics.pad).child(button))
++                    .into_any_element()
++            }
++        }
++    }
++
+     /// The button that brings a sheet the reader scrolled away back to the sung line.
+     pub(super) fn follow(&self, cx: &mut Context<Self>) -> Option<Div> {
+         if !self.panel.titled {
+@@ -1386,7 +1451,7 @@ impl LyricsSheet {
+                         let plain = plain_lyrics(text, romanized, wrap_width, &sung, window);
+                         Placed::alone(plain.px(verse_pad).into_any_element(), window)
+                     }
+-                    _ => Placed::alone(wordless("lyrics-missing", "icons/mic-off.svg"), window),
++                    _ => Placed::alone(self.missing(cx), window),
+                 }
+             }
+             (None, LyricsState::Idle) => Placed::alone(empty("lyrics-idle"), window),
+@@ -1395,9 +1460,7 @@ impl LyricsSheet {
+                 wordless("lyrics-instrumental", "icons/audio-lines.svg"),
+                 window,
+             ),
+-            (None, LyricsState::Missing) => {
+-                Placed::alone(wordless("lyrics-missing", "icons/mic-off.svg"), window)
+-            }
++            (None, LyricsState::Missing) => Placed::alone(self.missing(cx), window),
+             (None, LyricsState::Failed(reason)) => {
+                 match Network::lost(cx) || music::trouble::offline(reason) {
+                     true => {
+-- 
+2.39.5 (Apple Git-154)
+
