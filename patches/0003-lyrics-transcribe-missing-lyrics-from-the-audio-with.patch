@@ -1,0 +1,464 @@
+From a99aa83539ce92430562b35c340f1991c1df277b Mon Sep 17 00:00:00 2001
+From: Sasha <sasha@ritsuko.dev>
+Date: Mon, 21 Dec 2026 11:32:53 +0000
+Subject: [PATCH 3/3] lyrics: transcribe missing lyrics from the audio with
+ Whisper
+
+A fallback source that fetches the track's audio (the file itself, YouTube by
+video id, or a YouTube search) and transcribes it to synced LRC with
+whisper.cpp. Transcripts are cached in ~/Library/Caches/sonora-ai-lyrics, a
+near-empty transcript counts as no lyrics, and the source is always enabled
+without touching saved settings. SONORA_AI_LYRICS=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/lyric-sources/examples/whisper_once.rs |  35 ++
+ crates/lyric-sources/src/lib.rs               |   1 +
+ crates/lyric-sources/src/whisper/mod.rs       | 355 ++++++++++++++++++
+ crates/sonora/src/main.rs                     |   1 +
+ crates/state/src/settings.rs                  |   4 +
+ 5 files changed, 396 insertions(+)
+ create mode 100644 crates/lyric-sources/examples/whisper_once.rs
+ create mode 100644 crates/lyric-sources/src/whisper/mod.rs
+
+diff --git a/crates/lyric-sources/examples/whisper_once.rs b/crates/lyric-sources/examples/whisper_once.rs
+new file mode 100644
+index 00000000..eec0bf8e
+--- /dev/null
++++ b/crates/lyric-sources/examples/whisper_once.rs
+@@ -0,0 +1,35 @@
++//! cargo run -p lyric-sources --example whisper_once -- <youtube id> <title> <artist> <seconds>
++use std::time::Duration;
++
++use lyric_sources::whisper::Whisper;
++use music::{LyricsProvider, LyricsQuery, TrackKey};
++
++#[tokio::main]
++async fn main() -> anyhow::Result<()> {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let query = LyricsQuery {
++        title: args[1].clone(),
++        artist: args[2].clone(),
++        album: None,
++        duration: Duration::from_secs(args[3].parse()?),
++        track: (!args[0].is_empty()).then(|| TrackKey {
++            provider: "youtube",
++            kind: "youtube",
++            id: args[0].clone(),
++        }),
++    };
++    let started = std::time::Instant::now();
++    let hits = Whisper::new().search(&query).await?;
++    println!(
++        "{} hit(s) in {:.1}s",
++        hits.len(),
++        started.elapsed().as_secs_f32()
++    );
++    if let Some(music::Lyrics::Synced { lines }) = hits.first().map(|hit| &hit.lyrics) {
++        for line in lines.iter().take(8) {
++            println!("{:>6.1}s  {}", line.start.as_secs_f32(), line.text);
++        }
++        println!("... {} lines", lines.len());
++    }
++    Ok(())
++}
+diff --git a/crates/lyric-sources/src/lib.rs b/crates/lyric-sources/src/lib.rs
+index 9b36e4cb..b2cfbdb6 100644
+--- a/crates/lyric-sources/src/lib.rs
++++ b/crates/lyric-sources/src/lib.rs
+@@ -8,3 +8,4 @@ pub mod lrclib;
+ pub mod lrcred;
+ pub mod netease;
+ pub mod unison;
++pub mod whisper;
+diff --git a/crates/lyric-sources/src/whisper/mod.rs b/crates/lyric-sources/src/whisper/mod.rs
+new file mode 100644
+index 00000000..30f573eb
+--- /dev/null
++++ b/crates/lyric-sources/src/whisper/mod.rs
+@@ -0,0 +1,355 @@
++//! PoC: lyrics transcribed from the track's own audio by Whisper, for when no other source has
++//! any. The lookup asks this source only after every other one came back empty (see
++//! `LyricsProvider::fallback`), so it never costs anything on a track that already has lyrics.
++//!
++//! The audio comes from the file itself for a local track, from YouTube by video id for a
++//! YouTube Music track, and from a YouTube search on title, artist and length for anything else.
++//! `yt-dlp`, `ffmpeg` and `whisper-cli` (whisper.cpp) do the work; every transcript is kept as an
++//! `.lrc` file so a track is transcribed once.
++//!
++//! Environment overrides: `SONORA_WHISPER_MODEL` (a ggml model file), `SONORA_WHISPER_LANGUAGE`
++//! (`auto` by default) and `SONORA_AI_LYRICS=0` to switch the source off.
++
++use std::hash::{Hash as _, Hasher as _};
++use std::path::{Path, PathBuf};
++use std::process::Stdio;
++use std::time::{Duration, Instant};
++
++use anyhow::{Context as _, Result, bail};
++use async_trait::async_trait;
++use lyrics::lrc;
++use music::{Lyrics, LyricsHit, LyricsProvider, LyricsQuery};
++use tokio::process::Command;
++use tokio::sync::Mutex;
++
++pub const SOURCE: &str = "Whisper AI";
++/// Below every real source, so a real sheet always wins a tie.
++const TRUST: u32 = 0;
++const MODEL: &str = ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin";
++/// Where Homebrew puts the tools on Apple silicon and Intel, since an app opened from Finder
++/// does not get the shell's PATH.
++const BIN_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
++/// How far a YouTube search result's length may be from the track's.
++const SEARCH_SLACK: u64 = 8;
++/// Fewer words than this in a whole song reads as an instrumental.
++const MIN_WORDS: usize = 20;
++/// A gap after a first line at 0:00 longer than this means Whisper ran it over an intro.
++const INTRO: Duration = Duration::from_secs(6);
++/// How long a first line pulled out of an intro is shown before the second.
++const FIRST_LINE: Duration = Duration::from_millis(2500);
++/// Lines Whisper is known to invent over music or silence, compared lowercased.
++const HALLUCINATIONS: [&str; 12] = [
++    "thank you for watching",
++    "thanks for watching",
++    "please subscribe",
++    "subtitles by",
++    "amara.org",
++    "субтитры",
++    "редактор субтитров",
++    "продолжение следует",
++    "спасибо за просмотр",
++    "[music]",
++    "(music)",
++    "♪",
++];
++
++pub struct Whisper {
++    /// One transcription at a time: Whisper already uses the whole GPU, and a lookup asked twice
++    /// for one track finds the first one's file once it gets the lock.
++    busy: Mutex<()>,
++}
++
++impl Whisper {
++    pub fn new() -> Self {
++        Self {
++            busy: Mutex::new(()),
++        }
++    }
++}
++
++impl Default for Whisper {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[async_trait]
++impl LyricsProvider for Whisper {
++    fn name(&self) -> &'static str {
++        SOURCE
++    }
++
++    fn fallback(&self) -> bool {
++        true
++    }
++
++    async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
++        if std::env::var("SONORA_AI_LYRICS").is_ok_and(|value| value == "0") {
++            return Ok(Vec::new());
++        }
++        let cached = cache_path(query)?;
++        if cached.exists() {
++            return Ok(read_cached(&cached, query).into_iter().collect());
++        }
++        let _busy = self.busy.lock().await;
++        if cached.exists() {
++            return Ok(read_cached(&cached, query).into_iter().collect());
++        }
++        let started = Instant::now();
++        log::info!(
++            "lyrics: {SOURCE} transcribing {} by {}",
++            query.title,
++            query.artist
++        );
++        let work = tempdir()?;
++        let result = transcribe(query, &work).await;
++        std::fs::remove_dir_all(&work).ok();
++        let mut lrc = result?;
++        // Whisper mumbles a few words over an instrumental. Too few means no lyrics, and the
++        // empty file keeps the track from being transcribed again.
++        if words(&lrc) < MIN_WORDS {
++            log::info!("lyrics: {SOURCE} heard no lyrics in {}", query.title);
++            lrc.clear();
++        }
++        if let Some(parent) = cached.parent() {
++            std::fs::create_dir_all(parent).ok();
++        }
++        std::fs::write(&cached, &lrc).context("writing the transcript")?;
++        log::info!(
++            "lyrics: {SOURCE} transcribed {} in {:.1}s",
++            query.title,
++            started.elapsed().as_secs_f32()
++        );
++        Ok(read_cached(&cached, query).into_iter().collect())
++    }
++}
++
++async fn transcribe(query: &LyricsQuery, work: &Path) -> Result<String> {
++    let wav = work.join("audio.wav");
++    match local_path(query) {
++        Some(path) => to_wav(&path, &wav).await?,
++        None => download(query, work).await?,
++    }
++    if !wav.exists() {
++        bail!("no audio found to transcribe");
++    }
++    let model = std::env::var("SONORA_WHISPER_MODEL")
++        .map(PathBuf::from)
++        .unwrap_or_else(|_| home().join(MODEL));
++    let language = std::env::var("SONORA_WHISPER_LANGUAGE").unwrap_or_else(|_| "auto".into());
++    let out = work.join("out");
++    run(Command::new(tool("whisper-cli")?)
++        .arg("-m")
++        .arg(&model)
++        .arg("-f")
++        .arg(&wav)
++        .args(["-l", &language, "-olrc", "-np", "-of"])
++        .arg(&out))
++    .await
++    .context("whisper-cli")?;
++    let lrc =
++        std::fs::read_to_string(out.with_extension("lrc")).context("reading whisper's lrc")?;
++    Ok(clean(&lrc))
++}
++
++/// Fetches the audio as 16 kHz mono WAV, what Whisper reads, into `work/audio.wav`.
++async fn download(query: &LyricsQuery, work: &Path) -> Result<()> {
++    let secs = query.duration.as_secs();
++    let target = match query.id_for("youtube") {
++        Some(id) => format!("https://music.youtube.com/watch?v={id}"),
++        None => format!("ytsearch5:{} - {} audio", query.artist, query.title),
++    };
++    let mut command = Command::new(tool("yt-dlp")?);
++    command
++        .args([
++            "-q",
++            "--no-warnings",
++            "--no-playlist",
++            "-f",
++            "bestaudio/best",
++            "-x",
++        ])
++        .args([
++            "--audio-format",
++            "wav",
++            "--postprocessor-args",
++            "ffmpeg:-ar 16000 -ac 1",
++        ])
++        .arg("--ffmpeg-location")
++        .arg(tool("ffmpeg")?)
++        .arg("-o")
++        .arg(work.join("audio.%(ext)s"));
++    if query.id_for("youtube").is_none() {
++        command.args(["--max-downloads", "1"]);
++        if secs > 0 {
++            command.args([
++                "--match-filter",
++                &format!(
++                    "duration > {} & duration < {}",
++                    secs.saturating_sub(SEARCH_SLACK),
++                    secs + SEARCH_SLACK
++                ),
++            ]);
++        }
++    }
++    command.arg(target);
++    // yt-dlp exits 101 once --max-downloads is reached, which is what we asked for.
++    match run(&mut command).await {
++        Ok(()) => Ok(()),
++        Err(_) if work.join("audio.wav").exists() => Ok(()),
++        Err(error) => Err(error.context("yt-dlp")),
++    }
++}
++
++async fn to_wav(from: &Path, to: &Path) -> Result<()> {
++    run(Command::new(tool("ffmpeg")?)
++        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
++        .arg(from)
++        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
++        .arg(to))
++    .await
++    .context("ffmpeg")
++}
++
++async fn run(command: &mut Command) -> Result<()> {
++    let output = command
++        .stdin(Stdio::null())
++        .kill_on_drop(true)
++        .output()
++        .await
++        .context("starting the tool")?;
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        bail!(
++            "{}: {}",
++            output.status,
++            stderr.trim().lines().last().unwrap_or_default()
++        );
++    }
++    Ok(())
++}
++
++fn words(lrc: &str) -> usize {
++    lrc.lines()
++        .map(|line| {
++            line.rsplit(']')
++                .next()
++                .unwrap_or_default()
++                .split_whitespace()
++                .count()
++        })
++        .sum()
++}
++
++/// Drops the lines Whisper invents and the ones left empty.
++fn clean(lrc: &str) -> String {
++    lrc.lines()
++        .filter(|line| {
++            let text = line
++                .rsplit(']')
++                .next()
++                .unwrap_or_default()
++                .trim()
++                .to_lowercase();
++            if line.starts_with("[by:") {
++                return false;
++            }
++            !text.is_empty() && !HALLUCINATIONS.iter().any(|junk| text.contains(junk))
++        })
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
++fn read_cached(path: &Path, query: &LyricsQuery) -> Option<LyricsHit> {
++    let text = std::fs::read_to_string(path).ok()?;
++    let mut lines = lrc::parse(&text);
++    // Whisper stretches its first segment back over an instrumental intro, so a first line at
++    // 0:00 long before the second one really starts just before that second one.
++    if let [first, second, ..] = lines.as_mut_slice()
++        && first.start.is_zero()
++        && second.start > INTRO
++    {
++        first.start = second.start - FIRST_LINE;
++    }
++    lrc::normalize(&mut lines);
++    if lines.is_empty() {
++        return None;
++    }
++    Some(LyricsHit {
++        source: SOURCE,
++        trust: TRUST,
++        lyrics: Lyrics::Synced {
++            lines: lines.into(),
++        },
++        instrumental: false,
++        title: query.title.clone(),
++        artist: query.artist.clone(),
++        album: query.album.clone(),
++        duration: (!query.duration.is_zero()).then_some(query.duration),
++        writers: Vec::new(),
++        attribution: None,
++    })
++}
++
++fn local_path(query: &LyricsQuery) -> Option<PathBuf> {
++    let id = &query.track.as_ref()?.id;
++    id.strip_prefix(music::LOCAL_TRACK_PREFIX)
++        .map(PathBuf::from)
++}
++
++fn cache_path(query: &LyricsQuery) -> Result<PathBuf> {
++    let mut hash = std::collections::hash_map::DefaultHasher::new();
++    match &query.track {
++        Some(track) => (track.kind, &track.id).hash(&mut hash),
++        None => (&query.title, &query.artist, query.duration.as_secs()).hash(&mut hash),
++    }
++    Ok(cache_dir().join(format!("{:016x}.lrc", hash.finish())))
++}
++
++fn cache_dir() -> PathBuf {
++    home().join("Library/Caches/sonora-ai-lyrics")
++}
++
++fn tempdir() -> Result<PathBuf> {
++    let nanos = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or(Duration::ZERO)
++        .as_nanos();
++    let dir = std::env::temp_dir().join(format!("sonora-whisper-{nanos}"));
++    std::fs::create_dir_all(&dir).context("creating a work folder")?;
++    Ok(dir)
++}
++
++fn home() -> PathBuf {
++    std::env::var_os("HOME")
++        .map(PathBuf::from)
++        .unwrap_or_default()
++}
++
++fn tool(name: &str) -> Result<PathBuf> {
++    let from_path = std::env::var_os("PATH")
++        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
++        .unwrap_or_default();
++    from_path
++        .into_iter()
++        .chain(BIN_DIRS.iter().map(PathBuf::from))
++        .map(|dir| dir.join(name))
++        .find(|candidate| candidate.is_file())
++        .with_context(|| format!("{name} is not installed"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn clean_drops_header_and_hallucinations() {
++        let lrc = "[by:whisper.cpp]\n[00:01.00] real line\n[00:02.00] Субтитры сделал DimaTorzok\n[00:03.00] \n[00:04.00] Thanks for watching!";
++        assert_eq!(clean(lrc), "[00:01.00] real line");
++    }
++
++    #[test]
++    fn words_skip_timestamps() {
++        assert_eq!(words("[00:01.00] one two\n[00:02.50] three"), 3);
++    }
++}
+diff --git a/crates/sonora/src/main.rs b/crates/sonora/src/main.rs
+index 3fec8611..162d0469 100644
+--- a/crates/sonora/src/main.rs
++++ b/crates/sonora/src/main.rs
+@@ -176,6 +176,7 @@ fn main() -> ExitCode {
+             Arc::new(lyric_sources::kugou::Kugou::new(lyrics_http.clone())),
+             Arc::new(lyric_sources::netease::NetEase::new(lyrics_http.clone())),
+             Arc::new(lyric_sources::genius::Genius::new(lyrics_http)),
++            Arc::new(lyric_sources::whisper::Whisper::new()),
+         ];
+         state::init(cx, io, database, providers, local_provider, lyrics);
+         #[cfg(target_os = "windows")]
+diff --git a/crates/state/src/settings.rs b/crates/state/src/settings.rs
+index eb4c3654..d5db78e7 100644
+--- a/crates/state/src/settings.rs
++++ b/crates/state/src/settings.rs
+@@ -1805,6 +1805,10 @@ impl AppSettings {
+     }
+ 
+     pub fn lyrics_provider_enabled(&self, provider: &str) -> bool {
++        // PoC: the Whisper fallback is always on and stays out of the saved settings.
++        if provider == "Whisper AI" {
++            return true;
++        }
+         self.values
+             .lyrics
+             .sources
+-- 
+2.39.5 (Apple Git-154)
+

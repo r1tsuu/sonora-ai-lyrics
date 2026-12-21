@@ -1,0 +1,56 @@
+# sonora-ai-lyrics
+
+Patches for [Sonora](https://github.com/sonorahq/sonora) that fill in missing lyrics by
+transcribing the song with Whisper. They only kick in when every other lyrics source comes back
+empty. The result shows up as normal time-synced lyrics, credited to "Whisper AI".
+
+Built against Sonora **0.55.1** (`8bd8042`). macOS only for now.
+
+| Patch | What it does |
+| --- | --- |
+| `0001` | Compiles Metal shaders at runtime. Only needed if you have no full Xcode. |
+| `0002` | Adds `LyricsProvider::fallback()`. Fallback sources run only when nothing else found lyrics. |
+| `0003` | The Whisper source. Gets audio from the local file, YouTube by video id, or a YouTube search, then runs `whisper-cli`. |
+
+## Apply
+
+```sh
+git clone https://github.com/sonorahq/sonora && cd sonora
+git checkout 8bd8042
+git am /path/to/sonora-ai-lyrics/patches/*.patch   # skip 0001 if you have Xcode
+cargo build --release --package sonora
+```
+
+## Runtime deps
+
+```sh
+brew install whisper-cpp yt-dlp ffmpeg
+mkdir -p ~/.cache/whisper-models && curl -L -o ~/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+```
+
+## Put it in the installed app
+
+```sh
+ditto /Applications/Sonora.app ~/Applications/Sonora-original.app   # backup
+cp target/release/sonora /Applications/Sonora.app/Contents/MacOS/sonora
+codesign -d --entitlements :- ~/Applications/Sonora-original.app > /tmp/sonora.entitlements
+codesign --force --sign - --entitlements /tmp/sonora.entitlements /Applications/Sonora.app
+```
+
+To undo, put the backup back.
+
+## Knobs
+
+- `SONORA_AI_LYRICS=0` turns the source off.
+- `SONORA_WHISPER_MODEL=/path/to/ggml-model.bin` uses a different model.
+- `SONORA_WHISPER_LANGUAGE=ru` skips language detection (`auto` by default).
+- Transcripts are cached in `~/Library/Caches/sonora-ai-lyrics/`. Delete a file to redo a song.
+  An empty file means Whisper heard fewer than 20 words, which is treated as an instrumental.
+
+## Notes
+
+- A cold transcription takes about 15 to 25 s on an M3 Max. Sonora looks up lyrics for the next
+  track ahead of time, so in a queue the next song is usually ready.
+- Accuracy is what you'd expect from Whisper on music: close, not exact.
+- Sonora is GPL-3.0-or-later and so are these patches.

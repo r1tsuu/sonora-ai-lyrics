@@ -1,0 +1,114 @@
+From 31818d470fef49a2c598416604b1e84b4d2b6d7c Mon Sep 17 00:00:00 2001
+From: Sasha <sasha@ritsuko.dev>
+Date: Mon, 21 Dec 2026 11:32:53 +0000
+Subject: [PATCH 2/3] lyrics: let a source be a last resort
+
+Adds LyricsProvider::fallback(). gather() asks fallback sources only once every
+other source has answered without usable lyrics, so a slow or costly source
+never runs for a track that already has a sheet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/logic/src/lyrics.rs | 63 +++++++++++++++++++++++++++-----------
+ crates/music/src/lib.rs    |  4 +++
+ 2 files changed, 49 insertions(+), 18 deletions(-)
+
+diff --git a/crates/logic/src/lyrics.rs b/crates/logic/src/lyrics.rs
+index ab4cf89c..0ed831a6 100644
+--- a/crates/logic/src/lyrics.rs
++++ b/crates/logic/src/lyrics.rs
+@@ -73,9 +73,53 @@ pub async fn gather(
+     query: LyricsQuery,
+     sender: tokio::sync::mpsc::UnboundedSender<Reply>,
+ ) -> anyhow::Result<Vec<&'static str>> {
++    let (mut fallbacks, providers): (Vec<_>, Vec<_>) = providers
++        .into_iter()
++        .partition(|provider| provider.fallback());
+     let mut tasks = JoinSet::new();
++    let mut usable = false;
+     for provider in providers {
+-        let query = query.clone();
++        spawn_search(&mut tasks, provider, query.clone());
++    }
++    let mut answered = Vec::new();
++    while !tasks.is_empty() {
++        tokio::select! {
++            // Dropping the foreground lookup (including on a provider change) must also
++            // stop its network requests. Dropping this JoinSet aborts the remaining tasks.
++            _ = sender.closed() => break,
++            found = tasks.join_next() => {
++                if let Some(Ok((name, found))) = found {
++                    if let Some(found) = &found {
++                        answered.push(name);
++                        usable |= found.iter().any(|hit| {
++                            lyrics::eligible(&query, hit) || hit.instrumental
++                        });
++                    }
++                    sender.send((Some(name), found.unwrap_or_default())).ok();
++                }
++                // The last resort starts only once everyone else came back with nothing.
++                if tasks.is_empty() && !usable {
++                    for provider in fallbacks.drain(..) {
++                        log::info!("lyrics: nothing found, asking {}", provider.name());
++                        spawn_search(&mut tasks, provider, query.clone());
++                    }
++                }
++            }
++        }
++    }
++    // A fallback never asked still has to tell the receiver it is done.
++    for provider in fallbacks {
++        sender.send((Some(provider.name()), Vec::new())).ok();
++    }
++    Ok(answered)
++}
++
++fn spawn_search(
++    tasks: &mut JoinSet<(&'static str, Option<Vec<LyricsHit>>)>,
++    provider: Arc<dyn LyricsProvider>,
++    query: LyricsQuery,
++) {
++    {
+         tasks.spawn(async move {
+             let name = provider.name();
+             let found = provider
+@@ -97,21 +141,4 @@ pub async fn gather(
+             (name, found)
+         });
+     }
+-    let mut answered = Vec::new();
+-    while !tasks.is_empty() {
+-        tokio::select! {
+-            // Dropping the foreground lookup (including on a provider change) must also
+-            // stop its network requests. Dropping this JoinSet aborts the remaining tasks.
+-            _ = sender.closed() => break,
+-            found = tasks.join_next() => {
+-                if let Some(Ok((name, found))) = found {
+-                    if found.is_some() {
+-                        answered.push(name);
+-                    }
+-                    sender.send((Some(name), found.unwrap_or_default())).ok();
+-                }
+-            }
+-        }
+-    }
+-    Ok(answered)
+ }
+diff --git a/crates/music/src/lib.rs b/crates/music/src/lib.rs
+index 57994513..d4cbd8cc 100644
+--- a/crates/music/src/lib.rs
++++ b/crates/music/src/lib.rs
+@@ -644,6 +644,10 @@ pub trait MusicApi: Send + Sync {
+ pub trait LyricsProvider: Send + Sync {
+     fn name(&self) -> &'static str;
+     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>>;
++    /// A last resort, asked only once every other source has answered without usable lyrics.
++    fn fallback(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// What an engine is started with. `equalizer` is shared rather than copied: the engine keeps
+-- 
+2.39.5 (Apple Git-154)
+
